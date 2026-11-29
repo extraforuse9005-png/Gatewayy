@@ -6,10 +6,12 @@ const admin = require('firebase-admin');
 const { ImapFlow } = require('imapflow');
 const { simpleParser } = require('mailparser');
 
-// ===== EDIT THESE TWO LINES =====
-const OWNER_EMAIL = 'extraforuse9005@gmail.com';
-const GOOGLE_CLIENT_ID = '294944502473-vjthm1hhhh0iqd6lusa9kjq5fttbv243.apps.googleusercontent.com';
-// =================================
+// ===== EDIT THESE =====
+const OWNER_EMAIL = 'your.gmail@gmail.com';
+const GOOGLE_CLIENT_ID = 'PASTE_CLIENT_ID_HERE.apps.googleusercontent.com';
+// Websites allowed to start payments from plain HTML pages (must start with https://)
+const PUBLIC_ALLOWED_ORIGINS = ['https://yoursite.com'];
+// =======================
 
 const PORT = process.env.PORT || 3000;
 const DB_FILE = path.join(__dirname, 'data.json');
@@ -20,8 +22,9 @@ const FLUSH_MS = 2000;
 const SESSION_MS = 30 * 24 * 60 * 60 * 1000;
 const CREDIT_WORDS = /(received|credited|credit|paid you|payment)/i;
 const MASK = '••••••••••••••••';
+const PUBLIC_MAX_AMOUNT = 5000;
+const PUBLIC_LIMIT_PER_MIN = 5;
 
-// Firebase service account JSON is stored in Render's environment variables
 const SERVICE_ACCOUNT = process.env.FIREBASE_SERVICE_ACCOUNT
   ? JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT)
   : null;
@@ -33,6 +36,7 @@ const SETTINGS_REF = () => fdb.collection('famepay_settings').doc('main');
 const ORDERS_COL = () => fdb.collection('famepay_orders');
 
 const app = express();
+app.set('trust proxy', 1);
 app.use(express.json());
 
 app.use('/api/v1', (req, res, next) => {
@@ -49,20 +53,17 @@ app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
 );
 
 // ---------- storage ----------
-// db is kept in memory for speed. Firestore is updated every 2 seconds.
 let db = { account: null, apiKey: null, orders: [], seen: [], sessions: {} };
 let lastError = null;
 let checking = false;
 let flushing = false;
 let settingsSaved = '';
-const orderSaved = new Map(); // order id -> JSON last written to Firestore
+const orderSaved = new Map();
 
-// Local fallback (only used when Firebase is not configured)
 function save() {
   if (!fdb) fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
 }
 
-// Writes only what changed to Firestore
 async function flush() {
   if (!fdb || flushing) return;
   flushing = true;
@@ -119,7 +120,7 @@ async function initStore() {
   }
 
   const s = await SETTINGS_REF().get();
-  const old = await fdb.collection('famepay').doc('main').get(); // data from the earlier version
+  const old = await fdb.collection('famepay').doc('main').get();
   const source = s.exists ? s.data() : (old.exists ? old.data() : null);
   if (source) {
     db.account = source.account || null;
@@ -132,7 +133,7 @@ async function initStore() {
   db.orders = snap.docs.map((d) => d.data());
   snap.docs.forEach((d) => orderSaved.set(d.id, JSON.stringify(d.data())));
   if (!snap.size && old.exists && (old.data().orders || []).length) {
-    db.orders = old.data().orders; // migrate orders from the earlier version
+    db.orders = old.data().orders;
   }
   console.log('Storage: Firestore. Loaded ' + db.orders.length + ' orders.');
 }
@@ -148,6 +149,13 @@ function parseAmount(v) {
   return Math.round(n * 100);
 }
 
+// Returns null (not sent), a valid URL string, or false (invalid)
+function cleanReturnUrl(v) {
+  if (v === undefined || v === null || v === '') return null;
+  const s = String(v).trim();
+  return /^https?:\/\/[^\s]{3,500}$/i.test(s) ? s : false;
+}
+
 function publicOrder(o, base = '') {
   return {
     id: o.id,
@@ -157,6 +165,7 @@ function publicOrder(o, base = '') {
     createdAt: o.createdAt,
     expiresAt: o.expiresAt,
     paidAt: o.paidAt,
+    return_url: o.returnUrl || null,
     pay_url: base + '/pay.html?id=' + o.id,
   };
 }
@@ -170,7 +179,7 @@ function expireOrders() {
   if (changed) save();
 }
 
-function createOrder(basePaise) {
+function createOrder(basePaise, returnUrl = null) {
   expireOrders();
   for (let slot = 1; slot <= SLOT_COUNT; slot++) {
     const amount = basePaise + slot;
@@ -179,6 +188,7 @@ function createOrder(basePaise) {
     const order = {
       id: newId(), baseAmount: basePaise, amount, status: 'pending',
       createdAt: now, expiresAt: now + ORDER_MS, paidAt: null, messageId: null,
+      returnUrl,
     };
     db.orders.push(order);
     save();
@@ -269,6 +279,7 @@ const bearer = (req) => (req.get('Authorization') || '').replace('Bearer ', '');
 const requireLogin = (req, res, next) => {
   const s = db.sessions[bearer(req)];
   if (!s || s.expires < Date.now()) return res.status(401).json({ error: 'Please sign in with Google.' });
+  req.session = s;
   next();
 };
 
@@ -312,6 +323,8 @@ app.get('/api/status', requireLogin, (req, res) => {
     passwordMask: a ? MASK : null,
     apiKey: a ? db.apiKey : null,
     lastError,
+    signedInName: req.session.name || '',
+    signedInEmail: req.session.email || '',
   });
 });
 
@@ -371,6 +384,7 @@ app.get('/api/dashboard', requireLogin, (req, res) => {
     range,
     totalReceived: Number(rupees(sum(success))),
     rangeReceived: Number(rupees(sum(rangeSuccess))),
+    requests: inRange.length,
     successCount: inRange.filter(o => o.status === 'success').length,
     failedCount: inRange.filter(o => o.status === 'failed').length,
     pendingCount: inRange.filter(o => o.status === 'pending').length,
@@ -381,7 +395,7 @@ app.get('/api/dashboard', requireLogin, (req, res) => {
 app.post('/api/orders', requireLogin, requireAccount, (req, res) => {
   const paise = parseAmount(req.body?.amount);
   if (!paise) return res.status(400).json({ error: 'Enter a valid amount, for example 10 or 49.5.' });
-  const o = createOrder(paise);
+  const o = createOrder(paise, null);
   if (!o) return res.status(429).json({ error: 'All 20 amounts for this base are busy. Wait a minute and try again.' });
   res.json(publicOrder(o));
 });
@@ -393,7 +407,7 @@ app.get('/api/orders', requireLogin, requireAccount, (req, res) => {
   );
 });
 
-// Public on purpose: the pay page (QR) loads this by order id
+// Public on purpose: the pay page loads this by order id
 app.get('/api/orders/:id', (req, res) => {
   expireOrders();
   const o = db.orders.find(x => x.id === req.params.id);
@@ -416,12 +430,92 @@ app.delete('/api/orders', requireLogin, requireAccount, (req, res) => {
   res.json({ ok: true });
 });
 
-// ---------- public API v1 (used by your own projects) ----------
+// ---------- public checkout (plain HTML pages, no secret key) ----------
+const publicHits = new Map(); // ip -> request times in the last minute
+
+function publicRateOk(ip) {
+  const now = Date.now();
+  const list = (publicHits.get(ip) || []).filter((t) => now - t < 60000);
+  if (list.length >= PUBLIC_LIMIT_PER_MIN) {
+    publicHits.set(ip, list);
+    return false;
+  }
+  list.push(now);
+  publicHits.set(ip, list);
+  return true;
+}
+
+function allowedOrigin(req) {
+  const origin = req.get('Origin') || '';
+  return PUBLIC_ALLOWED_ORIGINS.includes(origin) ? origin : null;
+}
+
+app.options('/api/public/payments', (req, res) => {
+  const origin = allowedOrigin(req);
+  if (origin) {
+    res.set('Access-Control-Allow-Origin', origin);
+    res.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.set('Access-Control-Allow-Headers', 'Content-Type');
+  }
+  res.sendStatus(204);
+});
+
+app.post('/api/public/payments', (req, res) => {
+  const origin = allowedOrigin(req);
+  if (!origin) return res.status(403).json({ error: 'This website is not allowed.' });
+  res.set('Access-Control-Allow-Origin', origin);
+
+  if (!publicRateOk(req.ip)) {
+    return res.status(429).json({ error: 'Too many payments. Wait one minute and try again.' });
+  }
+  if (!db.account) return res.status(403).json({ error: 'Payment service not ready.' });
+
+  const paise = parseAmount(req.body?.amount);
+  if (!paise || paise / 100 > PUBLIC_MAX_AMOUNT) {
+    return res.status(400).json({ error: 'Enter an amount between 0.01 and ' + PUBLIC_MAX_AMOUNT + '.' });
+  }
+
+  const ret = cleanReturnUrl(req.body?.return_url);
+  const okReturn = ret && PUBLIC_ALLOWED_ORIGINS.some((o) => ret === o || ret.startsWith(o + '/'));
+  if (!okReturn) {
+    return res.status(400).json({ error: 'return_url must be on an allowed website.' });
+  }
+
+  const o = createOrder(paise, ret);
+  if (!o) return res.status(429).json({ error: 'Busy. Try again in a minute.' });
+
+  res.json({
+    id: o.id,
+    requested_amount: Number(rupees(o.baseAmount)),
+    amount: Number(rupees(o.amount)),
+    status: o.status,
+    pay_url: `${req.protocol}://${req.get('host')}/pay.html?id=${o.id}`,
+    expires_at: o.expiresAt,
+  });
+});
+
+app.get('/api/public/payments/:id', (req, res) => {
+  const origin = allowedOrigin(req);
+  if (origin) res.set('Access-Control-Allow-Origin', origin);
+  expireOrders();
+  const o = db.orders.find((x) => x.id === req.params.id);
+  if (!o) return res.status(404).json({ error: 'Payment not found.' });
+  res.json({
+    id: o.id,
+    status: o.status,
+    requested_amount: Number(rupees(o.baseAmount)),
+    amount: Number(rupees(o.amount)),
+    paid_at: o.paidAt,
+  });
+});
+
+// ---------- public API v1 (for servers that hold the key) ----------
 const apiOrder = (o, base) => ({
   id: o.id,
   requested_amount: Number(rupees(o.baseAmount)),
   amount: Number(rupees(o.amount)),
   status: o.status,
+  return_url: o.returnUrl || null,
   pay_url: base + '/pay.html?id=' + o.id,
   expires_at: o.expiresAt,
 });
@@ -429,7 +523,9 @@ const apiOrder = (o, base) => ({
 app.post('/api/v1/payments', requireApiKey, (req, res) => {
   const paise = parseAmount(req.body?.amount);
   if (!paise) return res.status(400).json({ error: 'amount must be a positive number' });
-  const o = createOrder(paise);
+  const ret = cleanReturnUrl(req.body?.return_url);
+  if (ret === false) return res.status(400).json({ error: 'return_url must start with http:// or https://' });
+  const o = createOrder(paise, ret);
   if (!o) return res.status(429).json({ error: 'Too many pending payments for this amount. Retry in a minute.' });
   res.json(apiOrder(o, `${req.protocol}://${req.get('host')}`));
 });
@@ -451,6 +547,6 @@ initStore()
   .then(() => {
     setInterval(flush, FLUSH_MS);
     setInterval(() => { expireOrders(); checkMail(); }, CHECK_MS);
-    app.listen(PORT, () => console.log('FamePay gateway running on port ' + PORT));
+    app.listen(PORT, () => console.log('FamGateway running on port ' + PORT));
   })
   .catch((e) => { console.error('Startup failed:', e.message); process.exit(1); });
