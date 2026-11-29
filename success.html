@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Payment Success</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700;800&display=swap">
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  [hidden]{display:none!important}
+  body{min-height:100vh;display:grid;place-items:center;padding:20px;font-family:Poppins,Arial,sans-serif;color:#1a0b5e;background:linear-gradient(160deg,#eefcf5 0%,#ffffff 55%,#e7fbf1 100%)}
+  .card{width:min(400px,100%);background:#fff;border:2px solid #a7f3d0;border-radius:30px;padding:46px 24px 40px;text-align:center;display:grid;justify-items:center;gap:18px;box-shadow:0 20px 50px rgba(16,185,129,.18)}
+  .icon{position:relative;width:150px;height:150px;display:grid;place-items:center;margin-bottom:6px}
+  .circle{width:120px;height:120px;border-radius:50%;border:5px solid #16c55a;display:grid;place-items:center;box-shadow:0 0 40px rgba(34,197,94,.35);background:#fff}
+  .circle svg{width:64px;height:64px}
+  .ray{position:absolute;width:26px;height:5px;border-radius:4px;background:#86efac}
+  .r1{top:14px;left:18px;transform:rotate(-40deg)}
+  .r2{top:14px;right:18px;transform:rotate(40deg)}
+  .r3{top:62px;left:-4px;transform:rotate(-18deg)}
+  .r4{top:62px;right:-4px;transform:rotate(18deg)}
+  h1{font-size:30px;font-weight:700;color:#064e3b;letter-spacing:-.01em}
+  .amt-box{width:100%;background:#dcfce7;border-radius:20px;padding:16px 20px}
+  #amount{font-size:46px;font-weight:800;color:#1a0b5e;letter-spacing:-.01em}
+  #msg{font-size:22px;color:#5b5f7a;font-weight:400}
+</style>
+</head>
+<body>
+<main>
+  <section class="card">
+    <div class="icon">
+      <span class="ray r1"></span><span class="ray r2"></span>
+      <span class="ray r3"></span><span class="ray r4"></span>
+      <div class="circle">
+        <svg viewBox="0 0 100 100" fill="none" stroke="#16c55a" stroke-width="10" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="22 52 42 72 78 32"></polyline>
+        </svg>
+      </div>
+    </div>
+
+    <h1>Payment Success</h1>
+
+    <div class="amt-box"><span id="amount">₹0.00</span></div>
+
+    <p id="msg">Redirecting ...</p>
+  </section>
+</main>
+
+<script>
+const id = new URLSearchParams(location.search).get('id');
+const $ = (s) => document.querySelector(s);
+
+(async () => {
+  if (!id) { $('#msg').textContent = 'Missing payment reference.'; return; }
+
+  let info;
+  try {
+    const r = await fetch('/api/orders/' + encodeURIComponent(id));
+    if (!r.ok) throw new Error('not found');
+    info = await r.json();
+  } catch {
+    $('#msg').textContent = 'Could not confirm the payment. Please check your balance.';
+    return;
+  }
+
+  // The server is the only source of truth. If it is not paid, go back to the pay page.
+  if (info.status !== 'success') {
+    location.replace('/pay.html?id=' + encodeURIComponent(id));
+    return;
+  }
+
+  // Show the amount the customer asked for (for example ₹250.00), not the extra paise
+  $('#amount').textContent = '₹' + info.requested_amount.toFixed(2);
+
+  if (!info.return_url) {
+    $('#msg').textContent = 'Payment received. You can close this page.';
+    return;
+  }
+
+  setTimeout(() => {
+    const u = new URL(info.return_url);
+    u.searchParams.set('payment_id', id);
+    u.searchParams.set('status', 'success');
+    u.searchParams.set('amount', info.amount.toFixed(2));
+    u.searchParams.set('requested_amount', info.requested_amount.toFixed(2));
+    location.href = u.toString();
+  }, 2500);
+})();
+</script>
+</body>
+</html>
