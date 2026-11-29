@@ -10,8 +10,11 @@
 <style>
   *{box-sizing:border-box;margin:0;padding:0}
   [hidden]{display:none!important}
-  body{min-height:100vh;display:grid;place-items:center;padding:20px;font-family:Poppins,Arial,sans-serif;color:#1b1140;background:linear-gradient(160deg,#f4f0ff 0%,#ffffff 55%,#efe9ff 100%)}
-  .card{position:relative;overflow:hidden;width:min(390px,100%);background:#fff;border:1px solid #ece6ff;border-radius:30px;padding:22px 22px 18px;box-shadow:0 20px 50px rgba(76,29,149,.18)}
+
+  html,body{height:100%;overflow:hidden;overscroll-behavior:none;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+  body{position:fixed;inset:0;display:grid;place-items:center;padding:12px;font-family:Poppins,Arial,sans-serif;color:#1b1140;background:linear-gradient(160deg,#f4f0ff 0%,#ffffff 55%,#efe9ff 100%)}
+
+  .card{position:relative;overflow:hidden;width:min(420px,100%);background:#fff;border:1px solid #ece6ff;border-radius:30px;padding:22px 22px 18px;box-shadow:0 20px 50px rgba(76,29,149,.18)}
   .swoosh{position:absolute;pointer-events:none;border-radius:50%}
   .s1{width:260px;height:260px;left:-150px;top:-150px;background:linear-gradient(135deg,#a78bfa,#6d28d9);opacity:.3}
   .s2{width:280px;height:280px;right:-170px;bottom:-180px;background:linear-gradient(135deg,#7c3aed,#c4b5fd);opacity:.25}
@@ -59,6 +62,15 @@
   .sec-text{display:flex;align-items:center;gap:8px;white-space:nowrap}
   .sec-text svg{width:22px;height:22px;flex:none}
   .sec-text b{color:#6d28d9;font-weight:700}
+
+  /* Shorter phone screens: shrink the QR a little so the whole card fits */
+  @media (max-height:720px){
+    .amount{font-size:44px}
+    .qr-frame{width:min(190px,56vw)}
+    #qr img,#qr canvas{width:160px!important;height:160px!important}
+    .save{padding:11px 20px}
+    .ring-wrap,.ring{width:58px;height:58px}
+  }
 </style>
 </head>
 <body>
@@ -128,6 +140,11 @@
 </main>
 
 <script>
+// Block scrolling, pulling, and zooming gestures on the page
+document.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
+document.addEventListener('gesturestart', (e) => e.preventDefault());
+document.addEventListener('contextmenu', (e) => e.preventDefault());
+
 const id = new URLSearchParams(location.search).get('id');
 const $ = (s) => document.querySelector(s);
 const C = 2 * Math.PI * 28; // ring circumference
