@@ -44,7 +44,7 @@ app.use('/api/v1', (req, res, next) => {
 });
 
 app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
-['app.js', 'style.css', 'pay.html', 'index.html'].forEach((f) =>
+['app.js', 'style.css', 'pay.html', 'success.html', 'index.html'].forEach((f) =>
   app.get('/' + f, (req, res) => res.sendFile(path.join(__dirname, f)))
 );
 
