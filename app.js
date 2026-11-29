@@ -286,47 +286,59 @@ async function pageIntegration() {
 
 // ---------- API docs: instructions an AI can follow ----------
 const SHARED_DOCS = `ROLE
-You are adding the FamGateway payment system to the user's project. Follow every rule below exactly. Do not invent endpoints, field names, or URLs. Do not use relative URLs for the gateway.
+You are adding the FamGateway payment system to the user's project. Follow every rule below exactly. Do not invent endpoints, fields, or URLs. If anything is missing or contradictory, ask the developer before implementing.
 
-GATEWAY CONFIG (copy these exactly)
-- Base URL: __BASE__/api/v1
+GATEWAY CONFIG
+- Base URL: __BASE__/api/v1 (always use this full URL, never a relative path)
 - API key: __KEY__
-- Every request must send the header: X-API-Key: __KEY__
-- Send Content-Type: application/json on every POST.
-- The gateway is a SEPARATE server. Never call /api/payments or any path that starts with / on the user's own site. Always use the full URL that starts with __BASE__.
-- Keep the API key on the server. Never put it in code that a customer can read (HTML, Flutter, or Android apps). The HTML and Flutter examples are for local testing only.
+- Every gateway request sends the header X-API-Key: __KEY__
+- Every POST sends the header Content-Type: application/json
 
-WHAT THE GATEWAY DOES
-Each payment has an "id". For every payment the gateway creates a unique payable amount: the requested amount plus 0.01 to 0.20. Example: requested 10 becomes payable 10.07. The customer pays that payable amount by UPI through the QR page. The gateway checks the owner's Gmail for the bank alert with that exact amount, then sets the payment to success.
+SECURITY RULES (mandatory)
+- The API key must stay on YOUR SERVER only, stored in an environment variable or server config.
+- Never put the API key in HTML, CSS, browser JavaScript, Flutter, Android, or any app a customer can download or inspect.
+- Your frontend calls YOUR server (for example /create_payment.php). Your server calls FamGateway. The customer never receives the API key.
+- Never accept a user ID or wallet balance from the frontend as trusted. Link each payment to the logged-in user on your server.
+- Never credit a balance from URL parameters.
 
-ENDPOINT 1: CREATE A PAYMENT
-Method: POST
-URL: __BASE__/payments
+UNIVERSAL RULES
+1. Use only the endpoints listed in this document. Do not guess or change paths.
+2. Validate the amount on your server before creating a payment (0.01 to 100000).
+3. Save the returned id in your database, with the user id and requested_amount, before sending the customer to pay_url.
+4. Use pay_url exactly as returned. Open it in the same tab.
+5. Show the payable amount (amount) exactly as returned. Never calculate or guess it.
+6. Credit only requested_amount, and only after your SERVER confirms status "success" with GET /payments/{id}.
+7. Credit each payment id only once. Use a unique constraint on the id and a database transaction.
+8. Never credit failed or pending payments.
+9. Reloading any page must never credit the same payment twice.
+
+HOW THE GATEWAY WORKS
+Each payment gets a unique payable amount: requested amount + 0.01 to 0.20. Example: 10 becomes 10.07. The customer scans the QR on pay_url and pays that exact amount. The gateway reads the owner's Gmail for the bank alert and sets the payment to success.
+
+ENDPOINT 1: CREATE A PAYMENT (server only)
+POST __BASE__/payments
 Headers: Content-Type: application/json, X-API-Key: __KEY__
-Body: {"amount": 10, "return_url": "https://yourwebsite.com/wallet.html"}
-- amount: number, required, 0.01 to 100000, decimals allowed.
-- return_url: optional. Where the customer goes after a successful payment (for example your wallet page or homepage). Must start with https:// or http://.
+Body: {"amount": 10, "return_url": "https://yoursite.com/wallet"}
+- amount: required, 0.01 to 100000, decimals allowed.
+- return_url: optional. Must start with http:// or https://.
 Response, HTTP 200:
 {
   "id": "a1b2c3d4e5f60718",
   "requested_amount": 10,
   "amount": 10.07,
   "status": "pending",
-  "return_url": "https://yourwebsite.com/wallet.html",
+  "return_url": "https://yoursite.com/wallet",
   "pay_url": "__BASE__/pay.html?id=a1b2c3d4e5f60718",
   "expires_at": 1731400180000
 }
-Meaning of each field:
-- id: save it. It identifies this payment everywhere.
-- amount: the EXACT amount the customer must pay. Show this to the customer.
-- requested_amount: the amount you credit to the user's balance after success.
-- pay_url: send the customer here (see ORDER OF OPERATIONS).
-- expires_at: Unix time in milliseconds. After this time the payment is failed.
+- id: save it with the user id and requested_amount.
+- amount: the exact payable amount to show the customer.
+- requested_amount: the amount to credit on success.
+- pay_url: send the customer here, unchanged.
+- expires_at: Unix time in milliseconds. The payment expires after this time.
 
-ENDPOINT 2: CHECK A PAYMENT
-Method: GET
-URL: __BASE__/payments/{id}
-Replace {id} with the saved id. No trailing slash.
+ENDPOINT 2: CHECK A PAYMENT (server only)
+GET __BASE__/payments/{id}
 Headers: X-API-Key: __KEY__
 Response, HTTP 200:
 {
@@ -337,89 +349,101 @@ Response, HTTP 200:
   "paid_at": null
 }
 status values:
-- "pending": not paid yet. Keep polling.
-- "success": paid. Credit requested_amount once, then stop polling.
-- "failed": not paid before expires_at. Credit nothing, then stop polling.
+- pending: keep checking.
+- success: credit requested_amount once, then stop checking.
+- failed: credit nothing, then stop checking.
 
-RETURN URL (redirect after payment)
-- When the payment succeeds, the gateway's payment page sends the customer to return_url and adds these query parameters: payment_id, status=success, amount (the paid amount), requested_amount.
-- Example: https://yourwebsite.com/wallet.html?payment_id=a1b2c3d4e5f60718&status=success&amount=10.07&requested_amount=10.00
-- The URL is for showing the customer the result only. Never credit a balance based on URL parameters.
-- When the customer arrives on return_url, your server must call ENDPOINT 2 with that payment_id and credit only if status is "success" and the id has not been credited before.
-- If return_url is not sent, the customer stays on the gateway's success screen.
-- To return the customer to your page automatically, open pay_url in the SAME tab (window.location.href = pay_url). Opening it in a new tab keeps the customer on your page, and they must return manually.
+RETURN URL
+After payment, the gateway sends the customer to return_url with these query parameters added: payment_id, status, amount, requested_amount. Use payment_id only to look up the payment. Always verify it with ENDPOINT 2 on your server before crediting. Never trust the status parameter.
 
 POLLING RULES
-- Poll every 3 seconds, no faster.
-- Stop when status is "success" or "failed".
-- Also stop at expires_at + 60 seconds and treat the payment as failed.
-- Poll from your server or a background job. Save the id first, so a page reload can continue checking.
+- Check every 3 seconds. Never faster.
+- Stop when status is success or failed.
+- Stop after expires_at + 60 seconds and treat the payment as failed.
+- Check from your server, so a page reload can continue the check.
 
-CREDITING RULES (most important)
-- Credit requested_amount. Never credit amount.
-- Credit only when status is "success".
-- Credit each id only once. Store the id with a unique constraint, and use INSERT ... ON CONFLICT DO NOTHING (or INSERT OR IGNORE) before adding the balance. Only add the balance if the insert actually happened.
-- Do the insert and the balance update in one database transaction.
-- Recommended tables:
-  users(id, balance)
-  credited_payments(id PRIMARY KEY, user_id, requested_amount, credited_at)
+CREDITING RULES
+- Credit only requested_amount. Never amount.
+- Credit only after ENDPOINT 2 returns status success.
+- Store the payment id with a unique constraint.
+- In one transaction: insert the id, then add the balance only if the insert succeeded.
+- A second attempt with the same id must change nothing.
 
-ERRORS
-- 400: amount missing or invalid, or return_url does not start with http:// or https://. Show the "error" text.
-- 401: X-API-Key missing or wrong. Check the key.
-- 403: the gateway owner has not connected Gmail yet. Show "Payment service not ready".
-- 404: id not found. Check the saved id.
-- 429: too many pending payments for this amount. Wait 1 minute and create again.
-- 5xx or network error: retry with a short delay, then show an error.
+ERROR HANDLING (handle every case)
+- 400: invalid amount or return_url. Show the "error" text to the developer, and a safe message to the customer.
+- 401: missing or wrong X-API-Key. Log it, show "Payment service unavailable." Never show the key.
+- 403: Gmail is not connected on the gateway. Show "Payment service not ready."
+- 404: unknown payment id. Stop checking and mark it failed only after confirming the id is correct.
+- 429: too many pending payments for this amount. Tell the customer to wait one minute and try again.
+- 5xx: temporary gateway error. Retry the status check after 5 seconds, up to the expiry limit. Never create a new payment automatically.
+- Network failure or timeout: retry the same GET request. Never call POST again after a failure, because that creates a duplicate payment.
+- Empty, plain-text, or malformed response: do not crash. Treat it like a temporary error and retry the status check.
+- Always check the HTTP status code and content type before parsing JSON.
 
-ORDER OF OPERATIONS IN YOUR APP
-1. The customer enters an amount and taps Pay (wallet page).
-2. Your server calls ENDPOINT 1 with return_url set to your wallet page, and saves the payment with status "pending".
-3. Your page sends the customer to pay_url in the same tab.
-4. The customer scans the QR and pays the exact amount. The gateway shows Payment Success and redirects to return_url.
-5. The customer lands on your wallet page with payment_id in the URL.
-6. Your server calls ENDPOINT 2 with payment_id. If status is "success" and it was not credited before, credit requested_amount once.
-7. Show "Payment received" and the new balance. If status is "pending", keep checking every 3 seconds.
+ORDER OF OPERATIONS
+1. The customer enters an amount on your site. Your frontend sends it to YOUR server.
+2. Your server validates the amount and the logged-in user, calls ENDPOINT 1, and saves id, user id, requested_amount, and status pending.
+3. Your frontend opens pay_url in the same tab.
+4. The customer pays the amount shown on the gateway page. The gateway sends them to return_url.
+5. Your server calls ENDPOINT 2 with payment_id. If status is success and the id is not yet credited, credit requested_amount once for that user.
+6. Show the updated balance. If the status is still pending, keep checking every 3 seconds on the server.
 
-TESTING CHECKLIST
+TESTING CHECKLIST (complete every item before going live)
 1. Create a payment for 10. Confirm amount is between 10.01 and 10.20.
-2. Open pay_url. Confirm the QR shows the same amount.
-3. Pay that amount. Confirm the page shows Payment Success and redirects to return_url.
-4. On return_url, confirm the server verifies status "success" and credits 10 (requested_amount), not 10.07.
-5. Reload the wallet page. Confirm the balance is not credited twice.
+2. Open pay_url. Confirm the amount shown equals amount.
+3. Pay exactly that amount. Confirm the success page appears and the customer reaches return_url.
+4. On return_url, confirm the server verifies success and credits 10 (requested_amount), not 10.07.
+5. Reload return_url. Confirm the balance is not credited twice.
+6. Let a payment expire. Confirm nothing is credited.
+7. Use a wrong API key on a test server. Confirm the error is handled and the key is never shown.
+8. Turn off internet or use a wrong base URL. Confirm the app shows a safe message and creates no duplicate payments.
+9. Let two different users pay. Confirm each balance is credited to the correct user.
+10. Do not declare the integration complete until a real payment has succeeded end to end.
 `;
 
 const FW_DOCS = {
   html: {
     label: 'HTML',
-    title: 'HTML + JavaScript (testing only)',
-    body: `YOUR TASK: create one HTML page that starts a payment and sends the customer to pay it.
-Step 1: Save the code below as index.html.
-Step 2: Open it in a browser, enter an amount, and tap Pay.
-Step 3: After payment, the gateway returns the customer to RETURN_URL. Your wallet page must verify the payment on your server before crediting (see PHP).
+    title: 'HTML frontend (calls your own server)',
+    body: `YOUR TASK: build the customer page. The page never talks to FamGateway directly and never contains the API key.
+Step 1: Build the server endpoint create_payment.php (see PHP docs). It must check that the user is logged in.
+Step 2: Save the code below as index.html on your website.
+Step 3: The page sends the amount to YOUR server, then opens pay_url in the same tab.
+Step 4: Crediting happens on the server when the customer returns to wallet_return.php. Never credit in this page.
 
 --- FILE: index.html ---
 <!DOCTYPE html>
 <html>
 <body>
-<input id="amount" type="number" value="10">
-<button onclick="pay()">Pay</button>
+<input id="amount" type="number" value="10" min="0.01" step="0.01">
+<button id="payBtn" onclick="pay()">Pay</button>
 <p id="msg"></p>
 <script>
-const BASE = "__BASE__/api/v1";
-const KEY = "__KEY__";
-const RETURN_URL = "https://yourwebsite.com/wallet.html";
-
 async function pay() {
+  const msg = document.getElementById("msg");
+  const btn = document.getElementById("payBtn");
   const amount = Number(document.getElementById("amount").value);
-  const r = await fetch(BASE + "/payments", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "X-API-Key": KEY },
-    body: JSON.stringify({ amount: amount, return_url: RETURN_URL })
-  });
-  const p = await r.json();
-  if (!r.ok) { document.getElementById("msg").textContent = p.error; return; }
-  window.location.href = p.pay_url;
+  btn.disabled = true;
+  msg.textContent = "Creating your payment...";
+  let r, data;
+  try {
+    r = await fetch("/create_payment.php", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ amount: amount })
+    });
+    data = await r.json().catch(() => null);
+  } catch (e) {
+    msg.textContent = "Network problem. Check your connection and try again. Nothing was charged.";
+    btn.disabled = false;
+    return;
+  }
+  if (!r.ok || !data || !data.pay_url) {
+    msg.textContent = (data && data.error) || "Payment service is busy. Please try again.";
+    btn.disabled = false;
+    return;
+  }
+  window.location.href = data.pay_url;
 }
 </script>
 </body>
@@ -430,147 +454,282 @@ async function pay() {
   php: {
     label: 'PHP',
     title: 'PHP (recommended for real websites)',
-    body: `YOUR TASK: add FamGateway to a PHP website. The API key stays on the server.
-Step 1: Enable the PHP curl and pdo_sqlite extensions.
-Step 2: Create famepay.php (gateway helper).
-Step 3: Create create_payment.php. Your page calls it to start a payment. It passes return_url.
-Step 4: Create wallet_return.php. The customer lands here after payment. It verifies the payment and credits once.
+    body: `YOUR TASK: add FamGateway to a PHP website. All gateway calls happen on the server. The API key lives in the server config only.
+Step 1: Enable the PHP curl, session, and pdo_sqlite extensions.
+Step 2: Create famepay.php (gateway helper). It handles network errors and invalid responses.
+Step 3: Create create_payment.php. Your frontend calls it. It checks the login, validates the amount, creates the payment, and saves it for that user.
+Step 4: Create wallet_return.php. The customer lands here after paying. It verifies the payment on the server and credits once.
 
 --- FILE: famepay.php ---
 <?php
 const FP_BASE = "__BASE__/api/v1";
 const FP_KEY = "__KEY__";
 
+// Returns [http_code, data_array_or_null, error_message_or_null]
 function fp_call($method, $path, $body = null) {
     $ch = curl_init(FP_BASE . $path);
     curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
     curl_setopt($ch, CURLOPT_HTTPHEADER, ["Content-Type: application/json", "X-API-Key: " . FP_KEY]);
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+    curl_setopt($ch, CURLOPT_TIMEOUT, 15);
     if ($body !== null) curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($body));
     $res = curl_exec($ch);
     $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $err = curl_error($ch);
     curl_close($ch);
-    return [$code, json_decode($res, true)];
+    if ($res === false) return [0, null, "network: " . $err];
+    $data = json_decode($res, true);
+    if (!is_array($data)) return [$code, null, "invalid response"];
+    return [$code, $data, null];
 }
 --- END FILE ---
 
 --- FILE: create_payment.php ---
 <?php
+session_start();
 require "famepay.php";
 header("Content-Type: application/json");
+
+if (empty($_SESSION["user_id"])) {
+    http_response_code(401);
+    echo json_encode(["error" => "Please log in first."]);
+    exit;
+}
+
 $body = json_decode(file_get_contents("php://input"), true);
-[$code, $res] = fp_call("POST", "/payments", [
-    "amount" => (float)($body["amount"] ?? 0),
-    "return_url" => "https://yourwebsite.com/wallet_return.php",
+$amount = (float)($body["amount"] ?? 0);
+if ($amount < 0.01 || $amount > 100000) {
+    http_response_code(400);
+    echo json_encode(["error" => "Enter an amount between 0.01 and 100000."]);
+    exit;
+}
+
+[$code, $res, $err] = fp_call("POST", "/payments", [
+    "amount" => $amount,
+    "return_url" => "https://yoursite.com/wallet_return.php",
 ]);
-http_response_code($code);
-echo json_encode($res);
+
+if ($err !== null || $code >= 500 || $code === 0) {
+    http_response_code(503);
+    echo json_encode(["error" => "Payment service is busy. Please try again."]);
+    exit;
+}
+if ($code !== 200 || !isset($res["id"])) {
+    http_response_code($code ?: 502);
+    echo json_encode(["error" => $res["error"] ?? "Payment could not be created."]);
+    exit;
+}
+
+// Save the payment for this user BEFORE sending them to pay_url
+$pdo = new PDO("sqlite:wallet.db");
+$pdo->exec("CREATE TABLE IF NOT EXISTS pending_payments (id TEXT PRIMARY KEY, user_id TEXT, requested_amount REAL, status TEXT DEFAULT 'pending')");
+$pdo->prepare("INSERT INTO pending_payments (id, user_id, requested_amount) VALUES (?, ?, ?)")
+    ->execute([$res["id"], (string)$_SESSION["user_id"], $res["requested_amount"]]);
+
+echo json_encode(["id" => $res["id"], "pay_url" => $res["pay_url"]]);
 --- END FILE ---
 
 --- FILE: wallet_return.php ---
 <?php
-// The customer lands here from the gateway: wallet_return.php?payment_id=...&status=success
+session_start();
 require "famepay.php";
+
+if (empty($_SESSION["user_id"])) { header("Location: /login.php"); exit; }
+$userId = (string)$_SESSION["user_id"];
+$id = $_GET["payment_id"] ?? "";
+
 $pdo = new PDO("sqlite:wallet.db");
+$pdo->exec("CREATE TABLE IF NOT EXISTS pending_payments (id TEXT PRIMARY KEY, user_id TEXT, requested_amount REAL, status TEXT DEFAULT 'pending')");
 $pdo->exec("CREATE TABLE IF NOT EXISTS credited_payments (id TEXT PRIMARY KEY, user_id TEXT, requested_amount REAL)");
 $pdo->exec("CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, balance REAL DEFAULT 0)");
 
-$id = $_GET["payment_id"] ?? "";
-[$code, $p] = fp_call("GET", "/payments/" . urlencode($id));
+// Only this user's own payments can be checked or credited
+$own = $pdo->prepare("SELECT id FROM pending_payments WHERE id = ? AND user_id = ?");
+$own->execute([$id, $userId]);
+if (!$own->fetch()) { exit("Payment not found for this account."); }
 
-if ($code === 200 && $p["status"] === "success") {
-    $userId = "1"; // replace with the logged-in user's id
+// Verify with the gateway (never trust URL parameters)
+[$code, $p, $err] = fp_call("GET", "/payments/" . urlencode($id));
+if ($err !== null || $code >= 500 || $code === 0) {
+    exit("Payment check is temporarily unavailable. Refresh this page in a few seconds.");
+}
+if ($code !== 200 || !isset($p["status"])) { exit("Payment could not be verified."); }
+if ($p["status"] === "pending") { exit("Payment still pending. Refresh in a few seconds."); }
+if ($p["status"] === "failed") { exit("Payment expired. Nothing was added to your wallet."); }
+
+// status is success: credit requested_amount ONCE, in one transaction
+if ($p["status"] === "success") {
     $pdo->beginTransaction();
     $ins = $pdo->prepare("INSERT OR IGNORE INTO credited_payments (id, user_id, requested_amount) VALUES (?, ?, ?)");
     $ins->execute([$id, $userId, $p["requested_amount"]]);
     if ($ins->rowCount() === 1) {
         $pdo->prepare("INSERT OR IGNORE INTO users (id, balance) VALUES (?, 0)")->execute([$userId]);
         $pdo->prepare("UPDATE users SET balance = balance + ? WHERE id = ?")->execute([$p["requested_amount"], $userId]);
+        $pdo->prepare("UPDATE pending_payments SET status = 'credited' WHERE id = ?")->execute([$id]);
     }
     $pdo->commit();
 }
 
 header("Location: /wallet.php");
---- END FILE ---`,
+--- END FILE ---
+
+Browser side: the page calls YOUR create_payment.php with {"amount": 10}, then opens the returned pay_url in the same tab. Never call the gateway URL from the browser.`,
+  },
+
+  python: {
+    label: 'Python',
+    title: 'Python (Flask, Django, or scripts)',
+    body: `YOUR TASK: add FamGateway to a Python project. Keep the API key in an environment variable on the server.
+Step 1: Run: pip install requests
+Step 2: Set the environment variable FAMGATEWAY_KEY to your API key on the server. Do not hard-code it in client code.
+Step 3: Create famepay.py with the code below.
+Step 4: Create the payment with create_payment, save it for the logged-in user, then send the customer to pay_url.
+Step 5: Verify with wait_for_payment on the server. Credit requested_amount once per id.
+
+--- FILE: famepay.py ---
+import os
+import time
+import requests
+
+BASE = "__BASE__/api/v1"
+KEY = os.environ.get("FAMGATEWAY_KEY", "__KEY__")
+HEADERS = {"X-API-Key": KEY, "Content-Type": "application/json"}
+
+def fg_request(method, path, body=None):
+    # Returns (http_status, data). Status 0 means a network failure.
+    try:
+        r = requests.request(method, BASE + path, json=body, headers=HEADERS, timeout=15)
+    except requests.RequestException as e:
+        return 0, {"error": "network: " + str(e)}
+    try:
+        data = r.json()
+    except ValueError:
+        data = {"error": "invalid response"}
+    return r.status_code, data
+
+def create_payment(amount, return_url):
+    code, data = fg_request("POST", "/payments", {"amount": amount, "return_url": return_url})
+    if code != 200:
+        raise RuntimeError(data.get("error", "Payment could not be created"))
+    return data  # id, requested_amount, amount, pay_url, expires_at
+
+def wait_for_payment(payment_id, expires_at_ms):
+    deadline = expires_at_ms + 60000
+    while time.time() * 1000 < deadline:
+        time.sleep(3)
+        code, p = fg_request("GET", "/payments/" + payment_id)
+        if code == 200 and p.get("status") in ("success", "failed"):
+            return p
+        if code == 404:
+            return {"status": "failed"}
+        if code in (401, 403):
+            raise RuntimeError("Gateway configuration problem. Check the API key.")
+        # 0 (network), 5xx, or invalid response: keep checking. Never create a new payment here.
+    return {"status": "failed"}
+--- END FILE ---
+
+Usage (server side only):
+p = create_payment(10, "https://yoursite.com/wallet")
+# save p["id"], the user id, and requested_amount 10 in your database, then redirect the customer to p["pay_url"]
+result = wait_for_payment(p["id"], p["expires_at"])
+if result["status"] == "success":
+    # credit requested_amount (10) once for this user, using a unique constraint on p["id"]
+    pass`,
   },
 
   flutter: {
     label: 'Flutter',
-    title: 'Flutter (Dart)',
-    body: `YOUR TASK: add FamGateway to a Flutter app.
+    title: 'Flutter (calls your own server)',
+    body: `YOUR TASK: add payments to a Flutter app. The app calls YOUR server only. The API key stays on your server and never goes into the app.
 Step 1: Run: flutter pub add http url_launcher
-Step 2: Create lib/famepay.dart with the code below.
-Step 3: On the Pay button, call createPayment(10, returnUrl), then open pay_url with launchUrl in the same screen.
-Step 4: When the app returns from the browser, call waitForPayment(id) and credit requested_amount once if status is "success". Do this on your backend when possible.
-Note: a key inside a published app can be read by anyone. For a released app, have your own server call FamGateway.
+Step 2: Create lib/payment_service.dart with the code below. Set myServer to your website address.
+Step 3: The server endpoint create_payment.php must be built first (see PHP docs). It needs the logged-in user's session. Send the same login cookie or token your app uses.
+Step 4: Open the returned pay_url in the browser. Never credit balances in the app. Your server credits the wallet after verification.
 
---- FILE: lib/famepay.dart ---
+--- FILE: lib/payment_service.dart ---
 import 'dart:convert';
 import 'package:http/http.dart' as http;
 
-const String fpBase = '__BASE__/api/v1';
-const String fpKey = '__KEY__';
+const String myServer = 'https://yoursite.com';
 
-Future<Map<String, dynamic>> createPayment(double amount, String returnUrl) async {
-  final res = await http.post(
-    Uri.parse(fpBase + '/payments'),
-    headers: {'Content-Type': 'application/json', 'X-API-Key': fpKey},
-    body: jsonEncode({'amount': amount, 'return_url': returnUrl}),
-  );
-  final data = jsonDecode(res.body) as Map<String, dynamic>;
-  if (res.statusCode != 200) throw Exception(data['error'] ?? 'Payment failed');
-  return data;
-}
-
-Future<Map<String, dynamic>> checkPayment(String id) async {
-  final res = await http.get(
-    Uri.parse(fpBase + '/payments/' + id),
-    headers: {'X-API-Key': fpKey},
-  );
-  return jsonDecode(res.body) as Map<String, dynamic>;
-}
-
-Future<Map<String, dynamic>> waitForPayment(String id, DateTime expiresAt) async {
-  while (DateTime.now().isBefore(expiresAt.add(const Duration(seconds: 60)))) {
-    await Future.delayed(const Duration(seconds: 3));
-    final p = await checkPayment(id);
-    if (p['status'] != 'pending') return p;
+// Asks YOUR server to create a payment. Returns {id, pay_url}.
+Future<Map<String, dynamic>> startPayment(double amount) async {
+  late http.Response res;
+  try {
+    res = await http
+        .post(
+          Uri.parse(myServer + '/create_payment.php'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({'amount': amount}),
+        )
+        .timeout(const Duration(seconds: 20));
+  } catch (e) {
+    throw Exception('Network problem. Nothing was charged. Please try again.');
   }
-  return {'status': 'failed'};
+
+  Map<String, dynamic> data;
+  try {
+    data = jsonDecode(res.body) as Map<String, dynamic>;
+  } catch (e) {
+    throw Exception('Unexpected server response. Please try again.');
+  }
+
+  if (res.statusCode != 200) {
+    throw Exception(data['error'] ?? 'Payment could not be started.');
+  }
+  return data;
 }
 --- END FILE ---
 
 Usage:
-final p = await createPayment(10, 'https://yourwebsite.com/wallet');
-await launchUrl(Uri.parse(p['pay_url']), mode: LaunchMode.inAppBrowserView);
-final expires = DateTime.fromMillisecondsSinceEpoch(p['expires_at']);
-final result = await waitForPayment(p['id'], expires);
-if (result['status'] == 'success') {
-  // credit p['requested_amount'] once per p['id']
-}`,
+final p = await startPayment(10);
+await launchUrl(Uri.parse(p['pay_url']), mode: LaunchMode.externalApplication);
+// Show "Waiting for payment". Refresh the wallet screen from your server after the customer returns.`,
   },
 
   java: {
     label: 'Java',
-    title: 'Java (Java 11+ and Gson)',
-    body: `YOUR TASK: add FamGateway to a Java server or desktop app.
+    title: 'Java (server side, Java 11+ and Gson)',
+    body: `YOUR TASK: add FamGateway to a Java server. The API key is read from an environment variable on the server.
 Step 1: Add the Gson dependency (com.google.code.gson:gson).
-Step 2: Create FamePay.java with the code below.
-Step 3: Call FamePay.createPayment(10, returnUrl). Send pay_url to the customer.
-Step 4: Call FamePay.waitForPayment(id, expiresAtMillis). If status is "success", credit requested_amount once per id, using a database unique constraint on id.
+Step 2: Set the environment variable FAMGATEWAY_KEY on the server.
+Step 3: Create FamePay.java with the code below.
+Step 4: Create the payment, save it for the logged-in user, then send the customer to pay_url.
+Step 5: Verify with waitForPayment on the server. Credit requested_amount once per id.
 
 --- FILE: FamePay.java ---
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.time.Duration;
 
 public class FamePay {
     static final String BASE = "__BASE__/api/v1";
-    static final String KEY = "__KEY__";
-    static final HttpClient client = HttpClient.newHttpClient();
+    static final String KEY = System.getenv("FAMGATEWAY_KEY") != null ? System.getenv("FAMGATEWAY_KEY") : "__KEY__";
+    static final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+
+    // Returns the HTTP status (0 on network failure) and the parsed body (or an error object)
+    static Object[] call(HttpRequest req) {
+        try {
+            HttpResponse<String> res = client.send(req, HttpResponse.BodyHandlers.ofString());
+            JsonObject body;
+            try {
+                body = JsonParser.parseString(res.body()).getAsJsonObject();
+            } catch (Exception e) {
+                body = new JsonObject();
+                body.addProperty("error", "invalid response");
+            }
+            return new Object[] { res.statusCode(), body };
+        } catch (IOException | InterruptedException e) {
+            JsonObject body = new JsonObject();
+            body.addProperty("error", "network: " + e.getMessage());
+            return new Object[] { 0, body };
+        }
+    }
 
     public static JsonObject createPayment(double amount, String returnUrl) throws Exception {
         String body = "{\\"amount\\": " + amount + ", \\"return_url\\": \\"" + returnUrl + "\\"}";
@@ -579,7 +738,9 @@ public class FamePay {
             .header("X-API-Key", KEY)
             .POST(HttpRequest.BodyPublishers.ofString(body))
             .build();
-        return parse(client.send(req, HttpResponse.BodyHandlers.ofString()).body());
+        Object[] r = call(req);
+        if ((int) r[0] != 200) throw new Exception(((JsonObject) r[1]).get("error").getAsString());
+        return (JsonObject) r[1];
     }
 
     public static JsonObject checkPayment(String id) throws Exception {
@@ -587,43 +748,49 @@ public class FamePay {
             .header("X-API-Key", KEY)
             .GET()
             .build();
-        return parse(client.send(req, HttpResponse.BodyHandlers.ofString()).body());
+        Object[] r = call(req);
+        return (JsonObject) r[1];
     }
 
     public static JsonObject waitForPayment(String id, long expiresAtMillis) throws Exception {
         while (System.currentTimeMillis() < expiresAtMillis + 60000) {
             Thread.sleep(3000);
-            JsonObject p = checkPayment(id);
-            if (!p.get("status").getAsString().equals("pending")) return p;
+            HttpRequest req = HttpRequest.newBuilder(URI.create(BASE + "/payments/" + id))
+                .header("X-API-Key", KEY).GET().build();
+            Object[] r = call(req);
+            int code = (int) r[0];
+            JsonObject p = (JsonObject) r[1];
+            if (code == 200 && p.has("status")) {
+                String s = p.get("status").getAsString();
+                if (s.equals("success") || s.equals("failed")) return p;
+            }
+            if (code == 404) break;
+            // 0, 5xx, or invalid response: keep checking. Never create a new payment here.
         }
         JsonObject failed = new JsonObject();
         failed.addProperty("status", "failed");
         return failed;
     }
-
-    static JsonObject parse(String text) {
-        return JsonParser.parseString(text).getAsJsonObject();
-    }
 }
 --- END FILE ---
 
-Usage:
-JsonObject p = FamePay.createPayment(10, "https://yourwebsite.com/wallet");
-System.out.println("Open: " + p.get("pay_url").getAsString());
+Usage (server side only):
+JsonObject p = FamePay.createPayment(10, "https://yoursite.com/wallet");
+// save p.get("id"), the user id, and requested_amount 10, then send the customer to p.get("pay_url")
 JsonObject r = FamePay.waitForPayment(p.get("id").getAsString(), p.get("expires_at").getAsLong());
 if (r.get("status").getAsString().equals("success")) {
-    // credit p.get("requested_amount") once per p.get("id")
+    // credit requested_amount (10) once per id, using a unique constraint
 }`,
   },
 
   kotlin: {
     label: 'Kotlin',
-    title: 'Kotlin (Android or JVM)',
-    body: `YOUR TASK: add FamGateway to a Kotlin app. Run network calls off the main thread (Dispatchers.IO in coroutines).
-Step 1: Create FamePay.kt with the code below. It uses only built-in libraries (org.json is part of Android).
-Step 2: Call createPayment(10.0, returnUrl) on a background thread. Open pay_url in a browser.
-Step 3: Call waitForPayment(id, expiresAt). If status is "success", credit requested_amount once per id.
-Note: an app's API key can be extracted. For a released app, have your own server call FamGateway.
+    title: 'Kotlin (server side, JVM or Ktor)',
+    body: `YOUR TASK: add FamGateway to a Kotlin server (JVM, Ktor, or Spring). The API key is read from an environment variable on the server. For Android apps, call your own server instead (see Flutter docs for the same pattern).
+Step 1: Set the environment variable FAMGATEWAY_KEY on the server.
+Step 2: Create FamePay.kt with the code below. It uses only the JDK and org.json.
+Step 3: Create the payment, save it for the logged-in user, then send the customer to pay_url.
+Step 4: Verify with waitForPayment on the server. Credit requested_amount once per id.
 
 --- FILE: FamePay.kt ---
 import org.json.JSONObject
@@ -631,92 +798,60 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 const val FP_BASE = "__BASE__/api/v1"
-const val FP_KEY = "__KEY__"
+val FP_KEY: String = System.getenv("FAMGATEWAY_KEY") ?: "__KEY__"
 
-fun fpRequest(method: String, path: String, body: String? = null): JSONObject {
-    val conn = URL(FP_BASE + path).openConnection() as HttpURLConnection
-    conn.requestMethod = method
-    conn.setRequestProperty("Content-Type", "application/json")
-    conn.setRequestProperty("X-API-Key", FP_KEY)
-    if (body != null) {
-        conn.doOutput = true
-        conn.outputStream.use { it.write(body.toByteArray()) }
+// Returns Pair(httpCode, json). httpCode 0 means a network failure.
+fun fpRequest(method: String, path: String, body: String? = null): Pair<Int, JSONObject> {
+    return try {
+        val conn = URL(FP_BASE + path).openConnection() as HttpURLConnection
+        conn.requestMethod = method
+        conn.connectTimeout = 10000
+        conn.readTimeout = 15000
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.setRequestProperty("X-API-Key", FP_KEY)
+        if (body != null) {
+            conn.doOutput = true
+            conn.outputStream.use { it.write(body.toByteArray()) }
+        }
+        val code = conn.responseCode
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
+        val json = try { JSONObject(text) } catch (e: Exception) { JSONObject().put("error", "invalid response") }
+        Pair(code, json)
+    } catch (e: Exception) {
+        Pair(0, JSONObject().put("error", "network: " + (e.message ?: "unknown")))
     }
-    val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
-    return JSONObject(stream.bufferedReader().use { it.readText() })
 }
 
-fun createPayment(amount: Double, returnUrl: String): JSONObject =
-    fpRequest("POST", "/payments",
+fun createPayment(amount: Double, returnUrl: String): JSONObject {
+    val (code, json) = fpRequest("POST", "/payments",
         JSONObject().put("amount", amount).put("return_url", returnUrl).toString())
-
-fun checkPayment(id: String): JSONObject = fpRequest("GET", "/payments/" + id)
+    if (code != 200) throw Exception(json.optString("error", "Payment could not be created"))
+    return json
+}
 
 fun waitForPayment(id: String, expiresAtMillis: Long): JSONObject {
     while (System.currentTimeMillis() < expiresAtMillis + 60000) {
         Thread.sleep(3000)
-        val p = checkPayment(id)
-        if (p.getString("status") != "pending") return p
+        val (code, json) = fpRequest("GET", "/payments/" + id)
+        if (code == 200) {
+            val status = json.optString("status")
+            if (status == "success" || status == "failed") return json
+        }
+        if (code == 404) break
+        // 0, 5xx, or invalid response: keep checking. Never create a new payment here.
     }
     return JSONObject().put("status", "failed")
 }
 --- END FILE ---
 
-Usage:
-val p = createPayment(10.0, "https://yourwebsite.com/wallet")
-// open p.getString("pay_url") in a browser
+Usage (server side only):
+val p = createPayment(10.0, "https://yoursite.com/wallet")
+// save p.getString("id"), the user id, and requested_amount 10.0, then send the customer to p.getString("pay_url")
 val result = waitForPayment(p.getString("id"), p.getLong("expires_at"))
 if (result.getString("status") == "success") {
-    // credit p.getDouble("requested_amount") once per p.getString("id")
+    // credit requested_amount once per id
 }`,
-  },
-
-  python: {
-    label: 'Python',
-    title: 'Python (Flask, Django, or scripts)',
-    body: `YOUR TASK: add FamGateway to a Python project. Keep the API key on the server.
-Step 1: Run: pip install requests
-Step 2: Create famepay.py with the code below.
-Step 3: Call create_payment(10, return_url). Send pay_url to the customer.
-Step 4: Call wait_for_payment(id, expires_at). If status is "success", credit requested_amount once per id.
-
---- FILE: famepay.py ---
-import time
-import requests
-
-BASE = "__BASE__/api/v1"
-KEY = "__KEY__"
-HEADERS = {"X-API-Key": KEY}
-
-def create_payment(amount, return_url):
-    r = requests.post(BASE + "/payments",
-                      json={"amount": amount, "return_url": return_url},
-                      headers=HEADERS, timeout=15)
-    data = r.json()
-    if r.status_code != 200:
-        raise Exception(data.get("error", "Payment failed"))
-    return data
-
-def check_payment(payment_id):
-    r = requests.get(BASE + "/payments/" + payment_id, headers=HEADERS, timeout=15)
-    return r.json()
-
-def wait_for_payment(payment_id, expires_at_ms):
-    while time.time() * 1000 < expires_at_ms + 60000:
-        time.sleep(3)
-        p = check_payment(payment_id)
-        if p["status"] != "pending":
-            return p
-    return {"status": "failed"}
---- END FILE ---
-
-Usage:
-p = create_payment(10, "https://yourwebsite.com/wallet")
-print(p["pay_url"])
-result = wait_for_payment(p["id"], p["expires_at"])
-if result["status"] == "success":
-    # credit p["requested_amount"] once per p["id"]
-    pass`,
   },
 };
 
@@ -737,7 +872,7 @@ async function pageApi() {
     const f = FW_DOCS[fw];
     view.innerHTML = `
       <header class="head"><h1 class="greet">API docs</h1>
-        <p class="muted">Copy the docs for your framework and give them to an AI. The docs contain the exact URLs, requests, responses, and rules.</p></header>
+        <p class="muted">Copy the docs for your framework and give them to an AI. The API key must stay on your server.</p></header>
       <section class="card form">
         <div class="split"><strong>Your API key</strong><button class="btn small ghost" id="regen" type="button">Regenerate</button></div>
         <p class="key">${showKey ? esc(st.apiKey) : MASK}</p>
